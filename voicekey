@@ -1,0 +1,227 @@
+#!/usr/bin/python3
+"""Toggle desktop dictation on GNOME/X11. Only the first invocation stays alive."""
+import argparse
+import ast
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import secrets
+import select
+import signal
+import socket
+import subprocess as sp
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
+
+HOME = Path.home()
+CONFIG = Path(os.getenv('XDG_CONFIG_HOME') or HOME / '.config') / 'voice-input/config.json'
+RUN = Path(os.getenv('XDG_RUNTIME_DIR') or f'/run/user/{os.getuid()}') / 'voice-input'
+XDO = '/usr/bin/xdotool'
+LIMIT = 300
+TERMINAL = re.compile(r'terminal|terminator|tilix|konsole|kitty|alacritty|wezterm|xterm|urxvt|guake|ghostty|kgx|org.gnome.console|"st"', re.I)
+
+
+def notify(message):
+    print(message, file=sys.stderr, flush=True)
+    try:
+        sp.run(['notify-send', '-a', 'voice-input', '-t', '2000', '语音输入', message],
+               timeout=2, stderr=sp.DEVNULL)
+    except (OSError, sp.TimeoutExpired):
+        pass
+
+
+def config():
+    cfg = json.loads(CONFIG.read_text())
+    if not isinstance(cfg, dict) or not all(isinstance(v, str) for v in cfg.values()):
+        raise ValueError('配置必须是字符串键值对')
+    base = cfg.get('base_url', '').strip().rstrip('/')
+    url = urllib.parse.urlsplit(base)
+    if not url.hostname or url.username is not None or url.query or url.fragment or not (
+        url.scheme == 'https' or (url.scheme == 'http' and url.hostname in ('localhost', '127.0.0.1', '::1'))
+    ):
+        raise ValueError('base_url 需要 HTTPS 地址或本机 HTTP 地址')
+    cfg['url'] = base if base.endswith('/audio/transcriptions') else base + '/audio/transcriptions'
+    if not cfg.get('model', '').strip():
+        raise ValueError('未配置 model')
+    if cfg.get('api_key') and not re.fullmatch(r'[!-~]+', cfg['api_key'].strip()):
+        raise ValueError('api_key 格式错误')
+    return cfg
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, *args):
+        return None  # Never forward audio or credentials to another URL.
+
+
+def transcribe(cfg, wav):
+    boundary = secrets.token_hex(24)
+    parts = []
+    for key in ('model', 'language'):
+        if cfg.get(key):
+            parts.append(f'--{boundary}\r\nContent-Disposition: form-data; name="{key}"\r\n\r\n{cfg[key]}\r\n'.encode())
+    parts += [(f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="voice.wav"\r\n'
+               'Content-Type: audio/wav\r\n\r\n').encode(), wav, f'\r\n--{boundary}--\r\n'.encode()]
+    headers = {'Content-Type': f'multipart/form-data; boundary={boundary}'}
+    if cfg.get('api_key'):
+        headers['Authorization'] = 'Bearer ' + cfg['api_key'].strip()
+    request = urllib.request.Request(cfg['url'], b''.join(parts), headers)
+    with urllib.request.build_opener(NoRedirect).open(request, timeout=60) as response:
+        result = json.load(response)
+    if not isinstance(result, dict) or not isinstance(result.get('text'), str):
+        raise ValueError('转写接口未返回 text 字段')
+    # Do not paste newlines, tabs or control sequences into a shell.
+    text = re.sub(r'[\x00-\x1f\x7f-\x9f\u2028\u2029]+', ' ', result['text']).strip()
+    if not text:
+        raise ValueError('没有识别到文字')
+    return text
+
+
+def output(*cmd):
+    return sp.check_output(cmd, timeout=2, stderr=sp.DEVNULL, text=True).strip()
+
+
+def paste_key(wmclass):
+    if re.search(r'gnome[.-]terminal', wmclass, re.I):
+        # GNOME Terminal users can rebind paste (e.g. to Ctrl+V).
+        schema = 'org.gnome.Terminal.Legacy.Keybindings:/org/gnome/terminal/legacy/keybindings/'
+        shortcut = ast.literal_eval(output('gsettings', 'get', schema, 'paste')).lower()
+        shortcut = shortcut.replace('<primary>', '<control>').replace('<ctrl>', '<control>')
+        return {'<control>v': 'ctrl+v', '<control><shift>v': 'ctrl+shift+v',
+                '<shift><control>v': 'ctrl+shift+v'}.get(shortcut)
+    return 'ctrl+shift+v' if TERMINAL.search(wmclass) else 'ctrl+v'
+
+
+def paste(text, target, watch):
+    # xclip forks a selection owner. Don't let it inherit our pipes.
+    sp.run(['xclip', '-selection', 'clipboard', '-in'], input=text.encode(),
+           stdout=sp.DEVNULL, stderr=sp.DEVNULL, timeout=3, check=True)
+    try:
+        key = paste_key(output('xprop', '-id', target, 'WM_CLASS'))
+        if not key:
+            notify('终端粘贴快捷键未适配，仅复制到剪贴板')
+            return
+        # Detect even a switch away and back. Never reactivate a previous window.
+        if output(XDO, 'getactivewindow') != target or select.select([watch], [], [], 0)[0]:
+            notify('窗口已切换，仅复制到剪贴板')
+            return
+        sp.run([XDO, 'key', '--clearmodifiers', key], check=True, timeout=2)
+    except (OSError, sp.SubprocessError):
+        notify('未能自动粘贴，文字已复制')
+
+
+def record(cfg, control, path):
+    args = ['pw-record', '--rate', '16000', '--channels', '1', '--format', 's16']
+    if cfg.get('mic') and cfg['mic'] != 'default':
+        args += ['--target', cfg['mic']]
+    with sp.Popen([*args, path], stderr=sp.DEVNULL) as proc:
+        try:
+            notify('正在录音，再按一次停止')
+            deadline = time.monotonic() + LIMIT
+            while not select.select([control], [], [], 0.2)[0]:
+                if proc.poll() is not None:
+                    raise RuntimeError('录音中断，请检查麦克风和 PipeWire')
+                if time.monotonic() >= deadline:
+                    raise RuntimeError('录音超过 5 分钟，已取消')
+            if control.recv(32) == b'cancel':
+                notify('已取消录音')
+                return None
+            proc.send_signal(signal.SIGINT)
+            # PipeWire 1.0 also returns 1 for a normal SIGINT stop.
+            if proc.wait(timeout=3) not in (0, 1):
+                raise RuntimeError('录音失败')
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    with wave.open(str(path), 'rb') as audio:
+        if audio.getnframes() < 3200:
+            raise ValueError('录音太短或麦克风没有输入')
+    return path.read_bytes()
+
+
+def dictate(control, path):
+    cfg = config()
+    if os.environ.get('XDG_SESSION_TYPE') == 'wayland' or not os.getenv('DISPLAY'):
+        raise RuntimeError('请在 X11 桌面中使用')
+    target = output(XDO, 'getactivewindow')
+    if int(target) == 0:
+        raise RuntimeError('请先选择输入窗口')
+    with sp.Popen(['xprop', '-root', '-spy', '_NET_ACTIVE_WINDOW'], stdout=sp.PIPE,
+                  stderr=sp.DEVNULL, bufsize=0) as monitor:
+        try:
+            watch = monitor.stdout
+            if not select.select([watch], [], [], 2)[0] or not watch.readline().strip().endswith(hex(int(target)).encode()):
+                raise RuntimeError('无法确认当前活动窗口')
+            wav = record(cfg, control, path)
+            path.unlink(missing_ok=True)
+            if wav is None:
+                return
+            (RUN / 'phase').write_text('转写中')
+            notify('正在转写…')
+            text = transcribe(cfg, wav)
+            while select.select([control], [], [], 0)[0]:
+                if control.recv(32) == b'cancel':
+                    return
+            paste(text, target, watch)
+        finally:
+            monitor.terminate()
+
+
+def main():
+    parser = argparse.ArgumentParser(description='按一次录音，再按一次停止并转写')
+    parser.add_argument('action', nargs='?', default='toggle', choices=['toggle', 'cancel', 'status'])
+    action = parser.parse_args().action
+    os.umask(0o077)
+    RUN.mkdir(mode=0o700, exist_ok=True)
+    endpoint, phase, path = RUN / 'control', RUN / 'phase', RUN / 'voice.wav'
+    # The lock is automatically released on exit, even after a crash.
+    with (RUN / 'lock').open('a') as lock, socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as control:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            state = phase.read_text() if phase.exists() else '启动中'
+            if action == 'status':
+                print(state)
+            elif state == '转写中' and action == 'toggle':
+                notify('上一段仍在转写')
+            else:
+                control.settimeout(1)
+                control.sendto(action.encode(), str(endpoint))
+                if state == '转写中':
+                    notify('将丢弃转写结果')
+            return
+        for item in (endpoint, phase, path):
+            item.unlink(missing_ok=True)
+        if action != 'toggle':
+            print('空闲 · ' + config()['model'])
+            return
+        control.bind(str(endpoint))
+        try:
+            phase.write_text('录音中')
+            dictate(control, path)
+        finally:
+            for item in (endpoint, phase, path):
+                item.unlink(missing_ok=True)
+
+
+if __name__ == '__main__':
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(1))
+    try:
+        main()
+    except urllib.error.HTTPError as e:
+        notify(f'转写失败：HTTP {e.code}，请检查接口、模型和密钥')
+        sys.exit(1)
+    except (urllib.error.URLError, TimeoutError):
+        notify('无法连接转写服务或请求超时')
+        sys.exit(1)
+    except (EOFError, wave.Error, sp.SubprocessError):
+        notify('录音或桌面命令失败，请检查麦克风、X11 和依赖')
+        sys.exit(1)
+    except (OSError, RuntimeError, ValueError) as e:
+        notify(str(e))
+        sys.exit(1)
